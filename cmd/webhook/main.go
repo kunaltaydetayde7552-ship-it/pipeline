@@ -234,10 +234,7 @@ func main() {
 		serviceName = "tekton-pipelines-webhook"
 	}
 
-	secretName := os.Getenv("WEBHOOK_SECRET_NAME")
-	if secretName == "" {
-		secretName = "webhook-certs" // #nosec
-	}
+	secretName := getWebhookSecretName()
 
 	webhookName := os.Getenv("WEBHOOK_ADMISSION_CONTROLLER_NAME")
 	if webhookName == "" {
@@ -278,6 +275,14 @@ func main() {
 		newConfigValidationController(webhookName),
 		newConversionController,
 	)
+}
+
+func getWebhookSecretName() string {
+	secretName, present := os.LookupEnv("WEBHOOK_SECRET_NAME")
+	if !present {
+		return "webhook-certs" // #nosec
+	}
+	return secretName
 }
 
 func handler(w http.ResponseWriter, r *http.Request) {
