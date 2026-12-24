@@ -359,6 +359,55 @@ func TestCancelPipelineRun(t *testing.T) {
 	}
 }
 
+func TestCancelPipelineRunUsesPipelineSpecForMissingChildReferences(t *testing.T) {
+	const pipelineRunName = "test-pipeline-run-cancelled"
+	pr := &v1.PipelineRun{
+		ObjectMeta: metav1.ObjectMeta{Name: pipelineRunName},
+		Spec: v1.PipelineRunSpec{
+			Status: v1.PipelineRunSpecStatusCancelled,
+		},
+		Status: v1.PipelineRunStatus{PipelineRunStatusFields: v1.PipelineRunStatusFields{
+			// The status snapshot survives the race even when ChildReferences has
+			// not been published to the lister yet.
+			PipelineSpec: &v1.PipelineSpec{Tasks: []v1.PipelineTask{{
+				Name:    "fan",
+				TaskRef: &v1.TaskRef{Name: "echo"},
+				Matrix: &v1.Matrix{Params: v1.Params{{
+					Name:  "x",
+					Value: v1.ParamValue{Type: v1.ParamTypeArray, ArrayVal: []string{"c1", "c2", "c3"}},
+				}}},
+			}}},
+		}},
+	}
+
+	ctx, _ := ttesting.SetupFakeContext(t)
+	cfg := config.NewStore(logtesting.TestLogger(t))
+	ctx = cfg.ToContext(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c, _ := test.SeedTestData(t, ctx, test.Data{
+		PipelineRuns: []*v1.PipelineRun{pr},
+		TaskRuns: []*v1.TaskRun{
+			{ObjectMeta: metav1.ObjectMeta{Name: pipelineRunName + "-fan-0"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: pipelineRunName + "-fan-1"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: pipelineRunName + "-fan-2"}},
+		},
+	})
+
+	if err := cancelPipelineRun(ctx, logtesting.TestLogger(t), pr, c.Pipeline); err != nil {
+		t.Fatalf("cancelPipelineRun returned an unexpected error: %v", err)
+	}
+	for _, name := range []string{pipelineRunName + "-fan-0", pipelineRunName + "-fan-1", pipelineRunName + "-fan-2"} {
+		tr, err := c.Pipeline.TektonV1().TaskRuns("").Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("couldn't get expected TaskRun %s, got error %s", name, err)
+		}
+		if tr.Spec.Status != v1.TaskRunSpecStatusCancelled {
+			t.Errorf("expected task %q to be marked as cancelled, was %q", tr.Name, tr.Spec.Status)
+		}
+	}
+}
+
 func TestGetChildObjectsFromPRStatusForTaskNames(t *testing.T) {
 	testCases := []struct {
 		name                   string

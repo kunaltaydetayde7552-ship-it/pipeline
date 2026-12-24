@@ -28,6 +28,7 @@ import (
 	v1 "github.com/tektoncd/pipeline/pkg/apis/pipeline/v1"
 	"github.com/tektoncd/pipeline/pkg/apis/pipeline/v1beta1"
 	clientset "github.com/tektoncd/pipeline/pkg/client/clientset/versioned"
+	"github.com/tektoncd/pipeline/pkg/reconciler/pipelinerun/resources"
 	"go.opentelemetry.io/otel/attribute"
 	"go.uber.org/zap"
 	jsonpatch "gomodules.xyz/jsonpatch/v2"
@@ -160,6 +161,17 @@ func cancelPipelineTaskRunsForTaskNames(ctx context.Context, logger *zap.Sugared
 		errs = append(errs, err.Error())
 	}
 
+	// ChildReferences can lag behind TaskRun creation. Recover the deterministic
+	// names of children described by the PipelineSpec so a cancellation that races
+	// with status publication still reaches TaskRuns/CustomRuns already created.
+	deterministicTRNames, deterministicCustomRunNames := getDeterministicChildNames(pr, taskNames)
+	trNameSet := sets.NewString(trNames...)
+	trNameSet.Insert(deterministicTRNames...)
+	trNames = trNameSet.List()
+	customRunNameSet := sets.NewString(customRunNames...)
+	customRunNameSet.Insert(deterministicCustomRunNames...)
+	customRunNames = customRunNameSet.List()
+
 	for _, taskRunName := range trNames {
 		logger.Infof("cancelling TaskRun %s", taskRunName)
 
@@ -178,6 +190,44 @@ func cancelPipelineTaskRunsForTaskNames(ctx context.Context, logger *zap.Sugared
 		}
 	}
 	return errs
+}
+
+// getDeterministicChildNames returns the names Tekton derives for children from
+// the PipelineRun's stored PipelineSpec. The status snapshot is preferred since
+// it contains the resolved PipelineRef spec; the inline spec is a fallback for
+// runs that have not persisted the snapshot yet.
+func getDeterministicChildNames(pr *v1.PipelineRun, taskNames sets.String) ([]string, []string) {
+	pipelineSpec := pr.Status.PipelineSpec
+	if pipelineSpec == nil {
+		pipelineSpec = pr.Spec.PipelineSpec
+	}
+	if pipelineSpec == nil {
+		return nil, nil
+	}
+
+	var taskRunNames []string
+	var customRunNames []string
+	tasks := append(append([]v1.PipelineTask{}, pipelineSpec.Tasks...), pipelineSpec.Finally...)
+	for i := range tasks {
+		pipelineTask := &tasks[i]
+		if taskNames.Len() > 0 && !taskNames.Has(pipelineTask.Name) {
+			continue
+		}
+
+		numberOfRuns := 1
+		var includeNames []string
+		if pipelineTask.IsMatrixed() {
+			numberOfRuns = pipelineTask.Matrix.CountCombinations()
+			includeNames = pipelineTask.Matrix.IncludeNames()
+		}
+		runNames := resources.GetNamesOfTaskRuns(pr.Status.ChildReferences, pipelineTask.Name, pr.Name, numberOfRuns, includeNames)
+		if pipelineTask.TaskRef.IsCustomTask() || pipelineTask.TaskSpec.IsCustomTask() {
+			customRunNames = append(customRunNames, runNames...)
+		} else if pipelineTask.PipelineRef == nil && pipelineTask.PipelineSpec == nil {
+			taskRunNames = append(taskRunNames, runNames...)
+		}
+	}
+	return taskRunNames, customRunNames
 }
 
 // getChildObjectsFromPRStatusForTaskNames returns taskruns and customruns in the PipelineRunStatus's ChildReferences,
